@@ -1,4 +1,4 @@
-from datetime import datetime
+From datetime import datetime
 import os
 import pandas as pd
 import requests
@@ -15,9 +15,7 @@ def calculate_atr(df: pd.DataFrame, period: int = 12) -> pd.Series:
   return true_range.rolling(period).mean()
 
 
-def fetch_twelvedata_spot(
-    symbol: str = "XAU/USD", interval: str = "1h", outputsize: int = 120
-):
+def fetch_twelvedata_spot(symbol: str = "XAU/USD", interval: str = "1h", outputsize: int = 120):
   """Lädt Spot-Gold (XAU/USD) über Twelve Data, falls TWELVEDATA_API_KEY gesetzt ist."""
   api_key = os.getenv("TWELVEDATA_API_KEY")
   if not api_key:
@@ -44,8 +42,8 @@ def fetch_twelvedata_spot(
     df = df.sort_values("datetime").set_index("datetime")
     for col in ["open", "high", "low", "close"]:
       df[col.capitalize()] = pd.to_numeric(df[col], errors="coerce")
-    df = df.dropna(subset=["Open", "High", "Low", "Close"])
-    if len(df) < 55:
+    df = df.dropna(subset=["High", "Low", "Close"])
+    if len(df) < 50:
       return None, None
     return df, "Gold Spot (XAU/USD - TwelveData)"
   except Exception as e:
@@ -64,16 +62,24 @@ def get_gold_data(interval: str = "1h", period: str = "1mo"):
       ("GC=F", "Gold Futures Fallback (GC=F)"),
   ]
 
+  session = requests.Session()
+  session.headers.update({
+      "User-Agent": (
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+          " (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+      )
+  })
+
   for symbol, label in candidates:
     print(f"Lade Marktdaten fuer {label} ({interval}, {period})...")
     try:
-      ticker = yf.Ticker(symbol)
+      ticker = yf.Ticker(symbol, session=session)
       df = ticker.history(period=period, interval=interval)
 
       if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
-      if not df.empty and len(df) >= 55:
+      if not df.empty and len(df) >= 50:
         return df, label
 
       print(f"Zu wenig Daten fuer {symbol} (Zeilen: {len(df)}).")
@@ -84,9 +90,9 @@ def get_gold_data(interval: str = "1h", period: str = "1mo"):
 
 
 def check_gold_setup() -> dict | None:
-  """Analysiert Gold auf 1H anhand der letzten abgeschlossenen Kerze und Momentum."""
+  """Analysiert Gold auf 1H und berechnet Trend, Einstieg, SL und TP."""
   df, source_label = get_gold_data(interval="1h", period="1mo")
-  if df is None or len(df) < 55:
+  if df is None:
     return None
 
   df = df.copy()
@@ -94,37 +100,29 @@ def check_gold_setup() -> dict | None:
   df["EMA_50"] = df["Close"].ewm(span=50, adjust=False).mean()
   df["ATR"] = calculate_atr(df, period=12)
 
-  # Letzte abgeschlossene Kerze (-2) statt noch laufender Kerze (-1)
-  last_closed = df.iloc[-2]
-  prev_closed = df.iloc[-3]
+  current_price = float(df["Close"].iloc[-1])
+  ema_20 = float(df["EMA_20"].iloc[-1])
+  ema_50 = float(df["EMA_50"].iloc[-1])
+  atr = float(df["ATR"].iloc[-1])
 
-  candle_time = str(df.index[-2])
-  open_price = float(last_closed["Open"])
-  close_price = float(last_closed["Close"])
-  prev_close = float(prev_closed["Close"])
-  ema_20 = float(last_closed["EMA_20"])
-  ema_50 = float(last_closed["EMA_50"])
-  atr = float(last_closed["ATR"])
-
-  if any(
-      pd.isna(x)
-      for x in [open_price, close_price, prev_close, ema_20, ema_50, atr]
+  if (
+      pd.isna(current_price)
+      or pd.isna(ema_20)
+      or pd.isna(ema_50)
+      or pd.isna(atr)
   ):
     print("Indikatoren enthalten NaN-Werte.")
     return None
 
-  is_bullish_candle = close_price > open_price and close_price > prev_close
-  is_bearish_candle = close_price < open_price and close_price < prev_close
+  entry_price = current_price
 
-  entry_price = close_price
-
-  if close_price > ema_20 and ema_20 > ema_50 and is_bullish_candle:
+  if current_price > ema_20 and ema_20 > ema_50:
     trend = "BULLISH 🟢"
     signal = "BUY (LONG)"
     trade_advice = "JA (Aufwärtstrend im 1H - Long Einstieg)"
     stop_loss = entry_price - (1.5 * atr)
     take_profit = entry_price + (3.0 * atr)
-  elif close_price < ema_20 and ema_20 < ema_50 and is_bearish_candle:
+  elif current_price < ema_20 and ema_20 < ema_50:
     trend = "BEARISH 🔴"
     signal = "SELL (SHORT)"
     trade_advice = "JA (Abwärtstrend im 1H - Short Einstieg)"
@@ -133,17 +131,17 @@ def check_gold_setup() -> dict | None:
   else:
     trend = "NEUTRAL / KORREKTUR 🟡"
     signal = "KEIN KLARES SIGNAL (NEUTRAL)"
-    trade_advice = "NEIN (Gegenbewegung oder kein klares Momentum)"
+    trade_advice = "NEIN (Warten auf klaren Trend / Seitwärtsphase)"
     stop_loss = 0.0
     take_profit = 0.0
 
   return {
-      "symbol": f"{source_label} [Kerze: {candle_time}]",
+      "symbol": source_label,
       "timeframe": "1H",
       "trend": trend,
       "signal": signal,
       "trade_advice": trade_advice,
-      "price": round(close_price, 2),
+      "price": round(current_price, 2),
       "entry": round(entry_price, 2),
       "sl": round(stop_loss, 2),
       "tp": round(take_profit, 2),
@@ -152,8 +150,30 @@ def check_gold_setup() -> dict | None:
   }
 
 
+def send_telegram_message(message_text: str) -> None:
+  """Sendet die Nachricht an Telegram ueber Umgebungsvariablen (Secrets)."""
+  token = os.getenv("TELEGRAM_TOKEN")
+  chat_id = os.getenv("TELEGRAM_CHAT_ID")
+
+  if not token or not chat_id:
+    print("Keine Telegram-Secrets gesetzt - Ausgabe nur in der Konsole.")
+    return
+
+  url = f"https://api.telegram.org/bot{token}/sendMessage"
+  payload = {
+      "chat_id": chat_id,
+      "text": message_text,
+  }
+  try:
+    response = requests.post(url, json=payload, timeout=10)
+    response.raise_for_status()
+    print("Telegram-Nachricht erfolgreich gesendet.")
+  except Exception as e:
+    print(f"Telegram-Fehler: {e}")
+
+
 def format_report(data: dict, current_time: str) -> str:
-  """Formatiert den Analysebericht für die Konsole."""
+  """Formatiert den Analysebericht fuer Konsole und Telegram."""
   lines = [
       "",
       "📊 1H UPDATE: GOLD STATUS 📊",
@@ -195,8 +215,12 @@ def main() -> None:
   if data:
     report = format_report(data, current_time)
     print(report)
+    send_telegram_message(report)
   else:
-    print("⚠️ 1H Gold-Bot: Warnung - Konnte keine Marktdaten abrufen.")
+    print("Konnte keine Daten abrufen.")
+    send_telegram_message(
+        "⚠️ 1H Gold-Bot: Warnung - Konnte keine Marktdaten abrufen."
+    )
 
 
 if __name__ == "__main__":
