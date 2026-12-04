@@ -1,4 +1,6 @@
+from datetime import datetime
 import os
+import time
 import pandas as pd
 import requests
 import yfinance as yf
@@ -14,7 +16,9 @@ def calculate_atr(df: pd.DataFrame, period: int = 12) -> pd.Series:
   return true_range.rolling(period).mean()
 
 
-def fetch_twelvedata_spot(symbol: str = "XAU/USD", interval: str = "1h", outputsize: int = 120):
+def fetch_twelvedata_spot(
+    symbol: str = "XAU/USD", interval: str = "1h", outputsize: int = 120
+):
   """Lädt Spot-Gold (XAU/USD) über Twelve Data, falls TWELVEDATA_API_KEY gesetzt ist."""
   api_key = os.getenv("TWELVEDATA_API_KEY")
   if not api_key:
@@ -31,6 +35,11 @@ def fetch_twelvedata_spot(symbol: str = "XAU/USD", interval: str = "1h", outputs
     resp = requests.get(url, params=params, timeout=15)
     resp.raise_for_status()
     payload = resp.json()
+
+    if payload.get("status") == "error":
+      print(f"Twelve Data API-Fehler: {payload.get('message')}")
+      return None, None
+
     values = payload.get("values")
     if not values or len(values) < 50:
       print("Twelve Data lieferte zu wenig Kerzen.")
@@ -155,7 +164,10 @@ def send_telegram_message(message_text: str) -> None:
   chat_id = os.getenv("TELEGRAM_CHAT_ID")
 
   if not token or not chat_id:
-    print("Keine Telegram-Secrets gesetzt - Ausgabe nur in der Konsole.")
+    print(
+        "Keine Telegram-Secrets gesetzt (TELEGRAM_TOKEN / TELEGRAM_CHAT_ID) -"
+        " Ausgabe nur in der Konsole."
+    )
     return
 
   url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -165,7 +177,9 @@ def send_telegram_message(message_text: str) -> None:
   }
   try:
     response = requests.post(url, json=payload, timeout=10)
-    response.raise_for_status()
+    if not response.ok:
+      print(f"Telegram API-Fehler ({response.status_code}): {response.text}")
+      return
     print("Telegram-Nachricht erfolgreich gesendet.")
   except Exception as e:
     print(f"Telegram-Fehler: {e}")
@@ -205,7 +219,7 @@ def format_report(data: dict, current_time: str) -> str:
   return "\n".join(lines)
 
 
-def main() -> None:
+def run_once() -> None:
   current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
   print(f"\n[{current_time}] Starte 1H Gold-Analyse...")
 
@@ -220,6 +234,14 @@ def main() -> None:
     send_telegram_message(
         "⚠️ 1H Gold-Bot: Warnung - Konnte keine Marktdaten abrufen."
     )
+
+
+def main() -> None:
+  # Für einen einzelnen Lauf run_once() nutzen; für stündlichen Betrieb Loop aktivieren:
+  run_once()
+  # while True:
+  #     run_once()
+  #     time.sleep(3600)
 
 
 if __name__ == "__main__":
