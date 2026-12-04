@@ -1,5 +1,90 @@
+from datetime import datetime
+import os
+import pandas as pd
+import requests
+import yfinance as yf
+
+
+def calculate_atr(df: pd.DataFrame, period: int = 12) -> pd.Series:
+  """Berechnet die Average True Range (ATR)."""
+  high_low = df["High"] - df["Low"]
+  high_close = (df["High"] - df["Close"].shift()).abs()
+  low_close = (df["Low"] - df["Close"].shift()).abs()
+  ranges = pd.concat([high_low, high_close, low_close], axis=1)
+  true_range = ranges.max(axis=1)
+  return true_range.rolling(period).mean()
+
+
+def fetch_twelvedata_spot(
+    symbol: str = "XAU/USD", interval: str = "1h", outputsize: int = 120
+):
+  """Lädt Spot-Gold (XAU/USD) über Twelve Data, falls TWELVEDATA_API_KEY gesetzt ist."""
+  api_key = os.getenv("TWELVEDATA_API_KEY")
+  if not api_key:
+    return None, None
+
+  url = "https://api.twelvedata.com/time_series"
+  params = {
+      "symbol": symbol,
+      "interval": interval,
+      "outputsize": outputsize,
+      "apikey": api_key,
+  }
+  try:
+    resp = requests.get(url, params=params, timeout=15)
+    resp.raise_for_status()
+    payload = resp.json()
+    values = payload.get("values")
+    if not values or len(values) < 50:
+      print("Twelve Data lieferte zu wenig Kerzen.")
+      return None, None
+
+    df = pd.DataFrame(values)
+    df["datetime"] = pd.to_datetime(df["datetime"])
+    df = df.sort_values("datetime").set_index("datetime")
+    for col in ["open", "high", "low", "close"]:
+      df[col.capitalize()] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    if len(df) < 55:
+      return None, None
+    return df, "Gold Spot (XAU/USD - TwelveData)"
+  except Exception as e:
+    print(f"Fehler bei Twelve Data: {e}")
+    return None, None
+
+
+def get_gold_data(interval: str = "1h", period: str = "1mo"):
+  """Versucht zuerst Twelve Data (XAU/USD), dann Yahoo XAUUSD=X und als Fallback GC=F."""
+  td_df, td_label = fetch_twelvedata_spot(symbol="XAU/USD", interval=interval)
+  if td_df is not None:
+    return td_df, td_label
+
+  candidates = [
+      ("XAUUSD=X", "Gold Spot (XAUUSD=X)"),
+      ("GC=F", "Gold Futures Fallback (GC=F)"),
+  ]
+
+  for symbol, label in candidates:
+    print(f"Lade Marktdaten fuer {label} ({interval}, {period})...")
+    try:
+      ticker = yf.Ticker(symbol)
+      df = ticker.history(period=period, interval=interval)
+
+      if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+
+      if not df.empty and len(df) >= 55:
+        return df, label
+
+      print(f"Zu wenig Daten fuer {symbol} (Zeilen: {len(df)}).")
+    except Exception as e:
+      print(f"Fehler bei {symbol}: {e}")
+
+  return None, None
+
+
 def check_gold_setup() -> dict | None:
-  """Analysiert Gold auf 1H anhand der letzten abgeschlossenen Kerze + Momentum."""
+  """Analysiert Gold auf 1H anhand der letzten abgeschlossenen Kerze und Momentum."""
   df, source_label = get_gold_data(interval="1h", period="1mo")
   if df is None or len(df) < 55:
     return None
@@ -9,7 +94,7 @@ def check_gold_setup() -> dict | None:
   df["EMA_50"] = df["Close"].ewm(span=50, adjust=False).mean()
   df["ATR"] = calculate_atr(df, period=12)
 
-  # Letzte ABGESCHLOSSENE Kerze (-2) statt laufender Kerze (-1)
+  # Letzte abgeschlossene Kerze (-2) statt noch laufender Kerze (-1)
   last_closed = df.iloc[-2]
   prev_closed = df.iloc[-3]
 
@@ -22,11 +107,12 @@ def check_gold_setup() -> dict | None:
   atr = float(last_closed["ATR"])
 
   if any(
-      pd.isna(x) for x in [close_price, prev_close, ema_20, ema_50, atr]
+      pd.isna(x)
+      for x in [open_price, close_price, prev_close, ema_20, ema_50, atr]
   ):
+    print("Indikatoren enthalten NaN-Werte.")
     return None
 
-  # Momentum-Bedingungen: Kerze muss in Trendrichtung schließen
   is_bullish_candle = close_price > open_price and close_price > prev_close
   is_bearish_candle = close_price < open_price and close_price < prev_close
 
@@ -35,13 +121,13 @@ def check_gold_setup() -> dict | None:
   if close_price > ema_20 and ema_20 > ema_50 and is_bullish_candle:
     trend = "BULLISH 🟢"
     signal = "BUY (LONG)"
-    trade_advice = "JA (Aufwärtstrend + bullische Bestätigung im 1H)"
+    trade_advice = "JA (Aufwärtstrend im 1H - Long Einstieg)"
     stop_loss = entry_price - (1.5 * atr)
     take_profit = entry_price + (3.0 * atr)
   elif close_price < ema_20 and ema_20 < ema_50 and is_bearish_candle:
     trend = "BEARISH 🔴"
     signal = "SELL (SHORT)"
-    trade_advice = "JA (Abwärtstrend + bearische Bestätigung im 1H)"
+    trade_advice = "JA (Abwärtstrend im 1H - Short Einstieg)"
     stop_loss = entry_price + (1.5 * atr)
     take_profit = entry_price - (3.0 * atr)
   else:
@@ -64,3 +150,54 @@ def check_gold_setup() -> dict | None:
       "ema_20": round(ema_20, 2),
       "ema_50": round(ema_50, 2),
   }
+
+
+def format_report(data: dict, current_time: str) -> str:
+  """Formatiert den Analysebericht für die Konsole."""
+  lines = [
+      "",
+      "📊 1H UPDATE: GOLD STATUS 📊",
+      "-----------------------------------",
+      f"• Asset: {data['symbol']} ({data['timeframe']})",
+      f"• Signal / Status: {data['signal']}",
+      f"• Trend: {data['trend']}",
+      f"• Empfehlung: {data['trade_advice']}",
+      "",
+      f"💵 Aktueller Preis: ${data['price']}",
+  ]
+
+  if data["sl"] > 0:
+    lines.extend([
+        f"🎯 Einstiegspreis: ${data['entry']}",
+        f"🛑 Stop-Loss (SL): ${data['sl']}",
+        f"🎯 Take-Profit (TP): ${data['tp']}",
+        "",
+    ])
+  else:
+    lines.extend([
+        f"🎯 Einstiegspreis: ${data['entry']} (Kein Trade aktiv)",
+        "",
+    ])
+
+  lines.extend([
+      f"• EMA 20: ${data['ema_20']} | EMA 50: ${data['ema_50']}",
+      f"🕒 Zeit: {current_time}",
+  ])
+  return "\n".join(lines)
+
+
+def main() -> None:
+  current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+  print(f"\n[{current_time}] Starte 1H Gold-Analyse...")
+
+  data = check_gold_setup()
+
+  if data:
+    report = format_report(data, current_time)
+    print(report)
+  else:
+    print("⚠️ 1H Gold-Bot: Warnung - Konnte keine Marktdaten abrufen.")
+
+
+if __name__ == "__main__":
+  main()
