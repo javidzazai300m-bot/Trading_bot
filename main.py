@@ -1,9 +1,12 @@
 from datetime import datetime
+import json
 import os
-import time
+from pathlib import Path
 import pandas as pd
 import requests
 import yfinance as yf
+
+STATE_FILE = Path("gold_bot_state.json")
 
 
 def calculate_atr(df: pd.DataFrame, period: int = 12) -> pd.Series:
@@ -108,13 +111,18 @@ def check_gold_setup() -> dict | None:
   df["EMA_50"] = df["Close"].ewm(span=50, adjust=False).mean()
   df["ATR"] = calculate_atr(df, period=12)
 
+  # Letzte abgeschlossene Kerze (-2) vs. laufende Kerze (-1)
   current_price = float(df["Close"].iloc[-1])
+  prev_close = float(df["Close"].iloc[-2])
+  prev_ema_20 = float(df["EMA_20"].iloc[-2])
   ema_20 = float(df["EMA_20"].iloc[-1])
   ema_50 = float(df["EMA_50"].iloc[-1])
   atr = float(df["ATR"].iloc[-1])
 
   if (
       pd.isna(current_price)
+      or pd.isna(prev_close)
+      or pd.isna(prev_ema_20)
       or pd.isna(ema_20)
       or pd.isna(ema_50)
       or pd.isna(atr)
@@ -124,16 +132,32 @@ def check_gold_setup() -> dict | None:
 
   entry_price = current_price
 
-  if current_price > ema_20 and ema_20 > ema_50:
+  # Früheres Short-Signal:
+  # 1) Bestätigter Abwärtstrend (Preis unter EMA 20 & EMA 20 unter EMA 50) ODER
+  # 2) Bruch unter EMA 20 nach oben liegendem EMA-20-Trend / Bruch unter EMA 50
+  strong_bearish = current_price < ema_20 and ema_20 < ema_50
+  early_bearish_break = (
+      current_price < ema_20 and prev_close >= prev_ema_20
+  ) or (current_price < ema_50 and current_price < ema_20)
+
+  strong_bullish = current_price > ema_20 and ema_20 > ema_50
+
+  if strong_bullish:
     trend = "BULLISH 🟢"
     signal = "BUY (LONG)"
     trade_advice = "JA (Aufwärtstrend im 1H - Long Einstieg)"
     stop_loss = entry_price - (1.5 * atr)
     take_profit = entry_price + (3.0 * atr)
-  elif current_price < ema_20 and ema_20 < ema_50:
+  elif strong_bearish:
     trend = "BEARISH 🔴"
     signal = "SELL (SHORT)"
     trade_advice = "JA (Abwärtstrend im 1H - Short Einstieg)"
+    stop_loss = entry_price + (1.5 * atr)
+    take_profit = entry_price - (3.0 * atr)
+  elif early_bearish_break:
+    trend = "BEARISH / RÜCKSETZER 🟠"
+    signal = "SELL (EARLY SHORT)"
+    trade_advice = "FRÜHES SHORT-SIGNAL (Bruch unter EMA / Rückgang)"
     stop_loss = entry_price + (1.5 * atr)
     take_profit = entry_price - (3.0 * atr)
   else:
@@ -156,6 +180,54 @@ def check_gold_setup() -> dict | None:
       "ema_20": round(ema_20, 2),
       "ema_50": round(ema_50, 2),
   }
+
+
+def should_send_telegram(data: dict, min_minutes_between_same: int = 45) -> bool:
+  """Verhindert doppelte Meldungen bei kurzen Cron-/Loop-Intervallen."""
+  now = datetime.now()
+  signal = data["signal"]
+  price = data["price"]
+
+  if not STATE_FILE.exists():
+    return True
+
+  try:
+    state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    last_signal = state.get("signal")
+    last_price = state.get("price")
+    last_time_str = state.get("timestamp")
+
+    # Bei Signalwechsel immer senden
+    if signal != last_signal:
+      return True
+
+    # Bei aktivem Trade (BUY / SELL) nur senden, wenn Preis sich deutlich bewegt (>= $10) oder genug Zeit vergangen ist
+    if signal != "KEIN KLARES SIGNAL (NEUTRAL)":
+      if last_price is not None and abs(price - float(last_price)) >= 10.0:
+        return True
+
+    if last_time_str:
+      last_time = datetime.fromisoformat(last_time_str)
+      elapsed_minutes = (now - last_time).total_seconds() / 60.0
+      if elapsed_minutes >= min_minutes_between_same:
+        return True
+
+    return False
+  except Exception:
+    return True
+
+
+def save_state(data: dict) -> None:
+  """Speichert den letzten Signalstatus lokal."""
+  try:
+    state = {
+        "signal": data["signal"],
+        "price": data["price"],
+        "timestamp": datetime.now().isoformat(),
+    }
+    STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+  except Exception as e:
+    print(f"Konnte Statusdatei nicht speichern: {e}")
 
 
 def send_telegram_message(message_text: str) -> None:
@@ -228,7 +300,11 @@ def run_once() -> None:
   if data:
     report = format_report(data, current_time)
     print(report)
-    send_telegram_message(report)
+    if should_send_telegram(data):
+      send_telegram_message(report)
+      save_state(data)
+    else:
+      print("Telegram-Versand übersprungen (kein neuer Status / Cooldown aktiv).")
   else:
     print("Konnte keine Daten abrufen.")
     send_telegram_message(
@@ -237,11 +313,7 @@ def run_once() -> None:
 
 
 def main() -> None:
-  # Für einen einzelnen Lauf run_once() nutzen; für stündlichen Betrieb Loop aktivieren:
   run_once()
-  # while True:
-  #     run_once()
-  #     time.sleep(3600)
 
 
 if __name__ == "__main__":
