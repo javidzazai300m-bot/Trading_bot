@@ -1,10 +1,3 @@
-from datetime import datetime
-import os
-import pandas as pd
-import requests
-import yfinance as yf
-
-
 def calculate_atr(df: pd.DataFrame, period: int = 12) -> pd.Series:
   """Berechnet die Average True Range (ATR)."""
   high_low = df["High"] - df["Low"]
@@ -97,7 +90,7 @@ def get_gold_data(interval: str = "1h", period: str = "1mo"):
 
 
 def check_gold_setup() -> dict | None:
-  """Analysiert Gold auf 1H und berechnet nur den passenden Einstieg für die aktive Richtung."""
+  """Analysiert Gold auf 1H und berechnet Trend, Buy/Sell-Einstieg sowie SL/TP."""
   df, source_label = get_gold_data(interval="1h", period="1mo")
   if df is None:
     return None
@@ -134,6 +127,16 @@ def check_gold_setup() -> dict | None:
 
   buffer = 0.1 * atr
 
+  # Trigger-Preise für Buy & Sell (inkl. fallendem Kurs / Short)
+  buy_entry = max(current_price, prev_high) + buffer
+  sell_entry = min(current_price, prev_low) - buffer
+
+  # SL & TP für beide Richtungen vorab berechnen (1.5 ATR SL / 3.0 ATR TP)
+  buy_sl = buy_entry - (1.5 * atr)
+  buy_tp = buy_entry + (3.0 * atr)
+  sell_sl = sell_entry + (1.5 * atr)
+  sell_tp = sell_entry - (3.0 * atr)
+
   strong_bullish = current_price > ema_20 and ema_20 > ema_50
   strong_bearish = current_price < ema_20 and ema_20 < ema_50
 
@@ -144,62 +147,44 @@ def check_gold_setup() -> dict | None:
       current_price < ema_20 and prev_close >= prev_ema_20
   ) or (current_price < ema_50 and current_price < ema_20)
 
-  buy_entry = None
-  short_entry = None
-  buy_sl = None
-  buy_tp = None
-  short_sl = None
-  short_tp = None
-
   if strong_bullish:
-    buy_entry = max(current_price, prev_high) + buffer
-    buy_sl = buy_entry - (1.5 * atr)
-    buy_tp = buy_entry + (3.0 * atr)
     entry_price = buy_entry
-    stop_loss = buy_sl
-    take_profit = buy_tp
     trend = "BULLISH 🟢"
     signal = "BUY (LONG) 🟢"
     trade_advice = f"JA (Long ab ${round(entry_price, 2)}) 🟢"
-  elif early_bullish_break:
-    buy_entry = max(current_price, prev_high, ema_20) + buffer
-    buy_sl = buy_entry - (1.5 * atr)
-    buy_tp = buy_entry + (3.0 * atr)
-    entry_price = buy_entry
     stop_loss = buy_sl
     take_profit = buy_tp
+  elif early_bullish_break:
+    entry_price = max(buy_entry, ema_20 + buffer)
     trend = "BULLISH / AUSBRUCH 🟢"
     signal = "BUY (EARLY LONG) 🟢"
     trade_advice = f"FRÜHES LONG-SIGNAL (ab ${round(entry_price, 2)}) 🟢"
+    stop_loss = entry_price - (1.5 * atr)
+    take_profit = entry_price + (3.0 * atr)
   elif strong_bearish:
-    # Nur wenn der Trend bärisch ist und nach unten läuft: Short-Einstieg berechnen
-    short_entry = min(current_price, prev_low) - buffer
-    short_sl = short_entry + (1.5 * atr)
-    short_tp = short_entry - (3.0 * atr)
-    entry_price = short_entry
-    stop_loss = short_sl
-    take_profit = short_tp
+    entry_price = sell_entry
     trend = "BEARISH 🔴"
-    signal = "SELL / SHORT 🔴"
-    trade_advice = f"JA (Short ab ${round(entry_price, 2)} bei fallendem Kurs) 🔴"
+    signal = "SELL (SHORT) 🔴"
+    trade_advice = f"JA (Short ab ${round(entry_price, 2)}) 🔴"
+    stop_loss = sell_sl
+    take_profit = sell_tp
   elif early_bearish_break:
-    # Früher Rücksetzer / Bruch nach unten: Short-Einstieg berechnen
-    short_entry = min(current_price, prev_low, ema_20) - buffer
-    short_sl = short_entry + (1.5 * atr)
-    short_tp = short_entry - (3.0 * atr)
-    entry_price = short_entry
-    stop_loss = short_sl
-    take_profit = short_tp
+    entry_price = min(sell_entry, ema_20 - buffer)
     trend = "BEARISH / RÜCKSETZER 🔴"
-    signal = "SELL / EARLY SHORT 🔴"
+    signal = "SELL (EARLY SHORT) 🔴"
     trade_advice = f"FRÜHES SHORT-SIGNAL (ab ${round(entry_price, 2)}) 🔴"
+    stop_loss = entry_price + (1.5 * atr)
+    take_profit = entry_price - (3.0 * atr)
   else:
     entry_price = current_price
-    stop_loss = 0.0
-    take_profit = 0.0
     trend = "NEUTRAL / KORREKTUR 🟡"
     signal = "KEIN KLARES SIGNAL (NEUTRAL) 🟡"
-    trade_advice = "NEUTRAL (Kein aktiver Buy- oder Short-Einstieg) 🟡"
+    trade_advice = (
+        f"NEUTRAL (Buy ab ${round(buy_entry, 2)} | Sell ab"
+        f" ${round(sell_entry, 2)}) 🟡"
+    )
+    stop_loss = 0.0
+    take_profit = 0.0
 
   return {
       "symbol": source_label,
@@ -208,15 +193,15 @@ def check_gold_setup() -> dict | None:
       "signal": signal,
       "trade_advice": trade_advice,
       "price": round(current_price, 2),
-      "buy_entry": round(buy_entry, 2) if buy_entry is not None else None,
-      "short_entry": round(short_entry, 2) if short_entry is not None else None,
+      "buy_entry": round(buy_entry, 2),
+      "sell_entry": round(sell_entry, 2),
       "entry": round(entry_price, 2),
       "sl": round(stop_loss, 2),
       "tp": round(take_profit, 2),
-      "buy_sl": round(buy_sl, 2) if buy_sl is not None else None,
-      "buy_tp": round(buy_tp, 2) if buy_tp is not None else None,
-      "short_sl": round(short_sl, 2) if short_sl is not None else None,
-      "short_tp": round(short_tp, 2) if short_tp is not None else None,
+      "buy_sl": round(buy_sl, 2),
+      "buy_tp": round(buy_tp, 2),
+      "sell_sl": round(sell_sl, 2),
+      "sell_tp": round(sell_tp, 2),
       "ema_20": round(ema_20, 2),
       "ema_50": round(ema_50, 2),
   }
@@ -250,7 +235,7 @@ def send_telegram_message(message_text: str) -> None:
 
 
 def format_report(data: dict, current_time: str) -> str:
-  """Formatiert den Analysebericht ohne widersprüchliche Gegen-Einstiege."""
+  """Formatiert den Analysebericht mit Aktuell, Buy-Einstieg, Sell-Einstieg und SL/TP."""
   lines = [
       "",
       "📊 1H UPDATE: GOLD STATUS 📊",
@@ -261,20 +246,20 @@ def format_report(data: dict, current_time: str) -> str:
       f"• Empfehlung: {data['trade_advice']}",
       "",
       f"1️⃣ Aktuell: ${data['price']}",
+      f"2️⃣ Buy-Einstieg: ${data['buy_entry']}",
+      f"3️⃣ Sell-Einstieg: ${data['sell_entry']}",
   ]
 
-  if data["buy_entry"] is not None:
-    lines.append(f"2️⃣ Buy-Einstieg: ${data['buy_entry']}")
-
-  if data["short_entry"] is not None:
-    lines.append(f"3️⃣ Short-Einstieg: ${data['short_entry']}")
-
   if data["sl"] > 0:
-    lines.append(f"4️⃣ SL / TP: SL ${data['sl']} | TP ${data['tp']}")
+    lines.append(
+        f"4️⃣ SL / TP (Aktiv): SL ${data['sl']} | TP ${data['tp']}"
+    )
   else:
-    lines.append("4️⃣ SL / TP: Kein aktiver Trade (Neutral)")
+    lines.append("4️⃣ SL / TP (Neutral): Noch kein aktiver Trade")
 
   lines.extend([
+      f"   • Buy-Plan: SL ${data['buy_sl']} | TP ${data['buy_tp']}",
+      f"   • Sell-Plan: SL ${data['sell_sl']} | TP ${data['sell_tp']}",
       "",
       f"• EMA 20: ${data['ema_20']} | EMA 50: ${data['ema_50']}",
       f"🕒 Zeit: {current_time}",
@@ -301,7 +286,3 @@ def run_once() -> None:
 
 def main() -> None:
   run_once()
-
-
-if __name__ == "__main__":
-  main()
