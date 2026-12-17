@@ -186,4 +186,114 @@ def check_gold_setup() -> dict | None:
     entry_price = current_price
     trend = "NEUTRAL / KORREKTUR 🟡"
     signal = "KEIN KLARES SIGNAL (NEUTRAL) 🟡"
-    trade_advice
+    trade_advice = (
+        f"NEUTRAL (Buy ab ${round(buy_entry, 2)} | Sell ab"
+        f" ${round(sell_entry, 2)}) 🟡"
+    )
+    stop_loss = 0.0
+    take_profit = 0.0
+
+  return {
+      "symbol": source_label,
+      "timeframe": "1H",
+      "trend": trend,
+      "signal": signal,
+      "trade_advice": trade_advice,
+      "price": round(current_price, 2),
+      "buy_entry": round(buy_entry, 2),
+      "sell_entry": round(sell_entry, 2),
+      "entry": round(entry_price, 2),
+      "sl": round(stop_loss, 2),
+      "tp": round(take_profit, 2),
+      "buy_sl": round(buy_sl, 2),
+      "buy_tp": round(buy_tp, 2),
+      "sell_sl": round(sell_sl, 2),
+      "sell_tp": round(sell_tp, 2),
+      "ema_20": round(ema_20, 2),
+      "ema_50": round(ema_50, 2),
+  }
+
+
+def send_telegram_message(message_text: str) -> None:
+  """Sendet die Nachricht an Telegram ueber Umgebungsvariablen (Secrets)."""
+  token = os.getenv("TELEGRAM_TOKEN")
+  chat_id = os.getenv("TELEGRAM_CHAT_ID")
+
+  if not token or not chat_id:
+    print(
+        "Keine Telegram-Secrets gesetzt (TELEGRAM_TOKEN / TELEGRAM_CHAT_ID) -"
+        " Ausgabe nur in der Konsole."
+    )
+    return
+
+  url = f"https://api.telegram.org/bot{token}/sendMessage"
+  payload = {
+      "chat_id": chat_id,
+      "text": message_text,
+  }
+  try:
+    response = requests.post(url, json=payload, timeout=10)
+    if not response.ok:
+      print(f"Telegram API-Fehler ({response.status_code}): {response.text}")
+      return
+    print("Telegram-Nachricht erfolgreich gesendet.")
+  except Exception as e:
+    print(f"Telegram-Fehler: {e}")
+
+
+def format_report(data: dict, current_time: str) -> str:
+  """Formatiert den Analysebericht mit Aktuell, Buy-Einstieg, Sell-Einstieg und SL/TP."""
+  lines = [
+      "",
+      "📊 1H UPDATE: GOLD STATUS 📊",
+      "-----------------------------------",
+      f"• Asset: {data['symbol']} ({data['timeframe']})",
+      f"• Signal / Status: {data['signal']}",
+      f"• Trend: {data['trend']}",
+      f"• Empfehlung: {data['trade_advice']}",
+      "",
+      f"1️⃣ Aktuell: ${data['price']}",
+      f"2️⃣ Buy-Einstieg: ${data['buy_entry']}",
+      f"3️⃣ Sell-Einstieg: ${data['sell_entry']}",
+  ]
+
+  if data["sl"] > 0:
+    lines.append(
+        f"4️⃣ SL / TP (Aktiv): SL ${data['sl']} | TP ${data['tp']}"
+    )
+  else:
+    lines.append("4️⃣ SL / TP (Neutral): Noch kein aktiver Trade")
+
+  lines.extend([
+      f"   • Buy-Plan: SL ${data['buy_sl']} | TP ${data['buy_tp']}",
+      f"   • Sell-Plan: SL ${data['sell_sl']} | TP ${data['sell_tp']}",
+      "",
+      f"• EMA 20: ${data['ema_20']} | EMA 50: ${data['ema_50']}",
+      f"🕒 Zeit: {current_time}",
+  ])
+  return "\n".join(lines)
+
+
+def run_once() -> None:
+  current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+  print(f"\n[{current_time}] Starte 1H Gold-Analyse...")
+
+  data = check_gold_setup()
+
+  if data:
+    report = format_report(data, current_time)
+    print(report)
+    send_telegram_message(report)
+  else:
+    print("Konnte keine Daten abrufen.")
+    send_telegram_message(
+        "⚠️ 1H Gold-Bot: Warnung - Konnte keine Marktdaten abrufen."
+    )
+
+
+def main() -> None:
+  run_once()
+
+
+if __name__ == "__main__":
+  main()
