@@ -19,7 +19,7 @@ def fetch_twelvedata_spot(
     symbol: str = "XAU/USD", interval: str = "1h", outputsize: int = 120
 ):
   """Lädt Spot-Gold (XAU/USD) über Twelve Data, falls TWELVEDATA_API_KEY gesetzt ist."""
-  api_key = os.getenv("TWELVEDATA_API_KEY")
+  api_key = os.getenv("TWELVEDATA_API_KEY", "").strip()
   if not api_key:
     return None, None
 
@@ -216,29 +216,25 @@ def check_gold_setup() -> dict | None:
 
 def send_telegram_message(message_text: str) -> None:
   """Sendet die Nachricht an Telegram ueber Umgebungsvariablen (Secrets)."""
-  token = os.getenv("TELEGRAM_TOKEN")
-  chat_id = os.getenv("TELEGRAM_CHAT_ID")
+  token = os.getenv("TELEGRAM_TOKEN", "").strip()
+  chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
   if not token or not chat_id:
-    print(
-        "Keine Telegram-Secrets gesetzt (TELEGRAM_TOKEN / TELEGRAM_CHAT_ID) -"
-        " Ausgabe nur in der Konsole."
+    raise RuntimeError(
+        "TELEGRAM_TOKEN oder TELEGRAM_CHAT_ID fehlt oder ist leer."
     )
-    return
 
   url = f"https://api.telegram.org/bot{token}/sendMessage"
   payload = {
       "chat_id": chat_id,
       "text": message_text,
   }
-  try:
-    response = requests.post(url, json=payload, timeout=10)
-    if not response.ok:
-      print(f"Telegram API-Fehler ({response.status_code}): {response.text}")
-      return
-    print("Telegram-Nachricht erfolgreich gesendet.")
-  except Exception as e:
-    print(f"Telegram-Fehler: {e}")
+  response = requests.post(url, json=payload, timeout=10)
+  if not response.ok:
+    raise RuntimeError(
+        f"Telegram API-Fehler ({response.status_code}): {response.text}"
+    )
+  print("Telegram-Nachricht erfolgreich gesendet.")
 
 
 def format_report(data: dict, current_time: str) -> str:
@@ -293,3 +289,7 @@ def run_once() -> None:
 
 def main() -> None:
   run_once()
+
+
+if __name__ == "__main__":
+  main()
