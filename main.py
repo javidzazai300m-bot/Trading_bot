@@ -97,7 +97,7 @@ def get_gold_data(interval: str = "1h", period: str = "1mo"):
 
 
 def check_gold_setup() -> dict | None:
-  """Analysiert Gold auf 1H und berechnet Trend, Einstieg, SL und TP (Long & Short)."""
+  """Analysiert Gold auf 1H und berechnet Trend, Buy/Sell-Einstieg sowie SL/TP."""
   df, source_label = get_gold_data(interval="1h", period="1mo")
   if df is None:
     return None
@@ -109,29 +109,44 @@ def check_gold_setup() -> dict | None:
 
   current_price = float(df["Close"].iloc[-1])
   prev_close = float(df["Close"].iloc[-2])
+  prev_high = float(df["High"].iloc[-2])
+  prev_low = float(df["Low"].iloc[-2])
   prev_ema_20 = float(df["EMA_20"].iloc[-2])
   ema_20 = float(df["EMA_20"].iloc[-1])
   ema_50 = float(df["EMA_50"].iloc[-1])
   atr = float(df["ATR"].iloc[-1])
 
-  if (
-      pd.isna(current_price)
-      or pd.isna(prev_close)
-      or pd.isna(prev_ema_20)
-      or pd.isna(ema_20)
-      or pd.isna(ema_50)
-      or pd.isna(atr)
+  if any(
+      pd.isna(x)
+      for x in [
+          current_price,
+          prev_close,
+          prev_high,
+          prev_low,
+          prev_ema_20,
+          ema_20,
+          ema_50,
+          atr,
+      ]
   ):
     print("Indikatoren enthalten NaN-Werte.")
     return None
 
-  entry_price = current_price
+  buffer = 0.1 * atr
 
-  # Bestätigte Trend-Signale
+  # Trigger-Preise für Buy & Sell (inkl. fallendem Kurs / Short)
+  buy_entry = max(current_price, prev_high) + buffer
+  sell_entry = min(current_price, prev_low) - buffer
+
+  # SL & TP für beide Richtungen vorab berechnen (1.5 ATR SL / 3.0 ATR TP)
+  buy_sl = buy_entry - (1.5 * atr)
+  buy_tp = buy_entry + (3.0 * atr)
+  sell_sl = sell_entry + (1.5 * atr)
+  sell_tp = sell_entry - (3.0 * atr)
+
   strong_bullish = current_price > ema_20 and ema_20 > ema_50
   strong_bearish = current_price < ema_20 and ema_20 < ema_50
 
-  # Frühe Ausbruchs- / Reversal-Signale (Long & Short)
   early_bullish_break = (
       current_price > ema_20 and prev_close <= prev_ema_20
   ) or (current_price > ema_50 and current_price > ema_20)
@@ -140,132 +155,35 @@ def check_gold_setup() -> dict | None:
   ) or (current_price < ema_50 and current_price < ema_20)
 
   if strong_bullish:
+    entry_price = buy_entry
     trend = "BULLISH 🟢"
     signal = "BUY (LONG) 🟢"
-    trade_advice = "JA (Aufwärtstrend im 1H - Long Einstieg) 🟢"
-    stop_loss = entry_price - (1.5 * atr)
-    take_profit = entry_price + (3.0 * atr)
+    trade_advice = f"JA (Long ab ${round(entry_price, 2)}) 🟢"
+    stop_loss = buy_sl
+    take_profit = buy_tp
   elif early_bullish_break:
+    entry_price = max(buy_entry, ema_20 + buffer)
     trend = "BULLISH / AUSBRUCH 🟢"
     signal = "BUY (EARLY LONG) 🟢"
-    trade_advice = "FRÜHES LONG-SIGNAL (Ausbruch über EMA / Anstieg) 🟢"
+    trade_advice = f"FRÜHES LONG-SIGNAL (ab ${round(entry_price, 2)}) 🟢"
     stop_loss = entry_price - (1.5 * atr)
     take_profit = entry_price + (3.0 * atr)
   elif strong_bearish:
+    entry_price = sell_entry
     trend = "BEARISH 🔴"
     signal = "SELL (SHORT) 🔴"
-    trade_advice = "JA (Abwärtstrend im 1H - Short Einstieg) 🔴"
-    stop_loss = entry_price + (1.5 * atr)
-    take_profit = entry_price - (3.0 * atr)
+    trade_advice = f"JA (Short ab ${round(entry_price, 2)}) 🔴"
+    stop_loss = sell_sl
+    take_profit = sell_tp
   elif early_bearish_break:
+    entry_price = min(sell_entry, ema_20 - buffer)
     trend = "BEARISH / RÜCKSETZER 🔴"
     signal = "SELL (EARLY SHORT) 🔴"
-    trade_advice = "FRÜHES SHORT-SIGNAL (Bruch unter EMA / Rückgang) 🔴"
+    trade_advice = f"FRÜHES SHORT-SIGNAL (ab ${round(entry_price, 2)}) 🔴"
     stop_loss = entry_price + (1.5 * atr)
     take_profit = entry_price - (3.0 * atr)
   else:
+    entry_price = current_price
     trend = "NEUTRAL / KORREKTUR 🟡"
     signal = "KEIN KLARES SIGNAL (NEUTRAL) 🟡"
-    trade_advice = "NEIN (Warten auf klaren Trend / Seitwärtsphase) 🟡"
-    stop_loss = 0.0
-    take_profit = 0.0
-
-  return {
-      "symbol": source_label,
-      "timeframe": "1H",
-      "trend": trend,
-      "signal": signal,
-      "trade_advice": trade_advice,
-      "price": round(current_price, 2),
-      "entry": round(entry_price, 2),
-      "sl": round(stop_loss, 2),
-      "tp": round(take_profit, 2),
-      "ema_20": round(ema_20, 2),
-      "ema_50": round(ema_50, 2),
-  }
-
-
-def send_telegram_message(message_text: str) -> None:
-  """Sendet die Nachricht an Telegram ueber Umgebungsvariablen (Secrets)."""
-  token = os.getenv("TELEGRAM_TOKEN")
-  chat_id = os.getenv("TELEGRAM_CHAT_ID")
-
-  if not token or not chat_id:
-    print(
-        "Keine Telegram-Secrets gesetzt (TELEGRAM_TOKEN / TELEGRAM_CHAT_ID) -"
-        " Ausgabe nur in der Konsole."
-    )
-    return
-
-  url = f"https://api.telegram.org/bot{token}/sendMessage"
-  payload = {
-      "chat_id": chat_id,
-      "text": message_text,
-  }
-  try:
-    response = requests.post(url, json=payload, timeout=10)
-    if not response.ok:
-      print(f"Telegram API-Fehler ({response.status_code}): {response.text}")
-      return
-    print("Telegram-Nachricht erfolgreich gesendet.")
-  except Exception as e:
-    print(f"Telegram-Fehler: {e}")
-
-
-def format_report(data: dict, current_time: str) -> str:
-  """Formatiert den Analysebericht fuer Konsole und Telegram."""
-  lines = [
-      "",
-      "📊 1H UPDATE: GOLD STATUS 📊",
-      "-----------------------------------",
-      f"• Asset: {data['symbol']} ({data['timeframe']})",
-      f"• Signal / Status: {data['signal']}",
-      f"• Trend: {data['trend']}",
-      f"• Empfehlung: {data['trade_advice']}",
-      "",
-      f"💵 Aktueller Preis: ${data['price']}",
-  ]
-
-  if data["sl"] > 0:
-    lines.extend([
-        f"🎯 Einstiegspreis: ${data['entry']}",
-        f"🛑 Stop-Loss (SL): ${data['sl']}",
-        f"🎯 Take-Profit (TP): ${data['tp']}",
-        "",
-    ])
-  else:
-    lines.extend([
-        f"🎯 Einstiegspreis: ${data['entry']} (Kein Trade aktiv) 🟡",
-        "",
-    ])
-
-  lines.extend([
-      f"• EMA 20: ${data['ema_20']} | EMA 50: ${data['ema_50']}",
-      f"🕒 Zeit: {current_time}",
-  ])
-  return "\n".join(lines)
-
-
-def run_once() -> None:
-  current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-  print(f"\n[{current_time}] Starte 1H Gold-Analyse...")
-
-  data = check_gold_setup()
-
-  if data:
-    report = format_report(data, current_time)
-    print(report)
-    send_telegram_message(report)
-  else:
-    print("Konnte keine Daten abrufen.")
-    send_telegram_message(
-        "⚠️ 1H Gold-Bot: Warnung - Konnte keine Marktdaten abrufen."
-    )
-
-
-def main() -> None:
-  run_once()
-
-
-if __name__ == "__main__":
-  main()
+    trade_advice
