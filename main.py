@@ -1,3 +1,10 @@
+from datetime import datetime
+import os
+import pandas as pd
+import requests
+import yfinance as yf
+
+
 def calculate_atr(df: pd.DataFrame, period: int = 12) -> pd.Series:
   """Berechnet die Average True Range (ATR)."""
   high_low = df["High"] - df["Low"]
