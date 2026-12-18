@@ -6,18 +6,17 @@ import yfinance as yf
 
 
 def calculate_atr(df: pd.DataFrame, period: int = 12) -> pd.Series:
-  """Berechnet die Average True Range (ATR)."""
+  """Berechnet die Average True Range (Wilder's ATR)."""
   high_low = df["High"] - df["Low"]
   high_close = (df["High"] - df["Close"].shift()).abs()
   low_close = (df["Low"] - df["Close"].shift()).abs()
-  ranges = pd.concat([high_low, high_close, low_close], axis=1)
-  true_range = ranges.max(axis=1)
-  return true_range.rolling(period).mean()
+  true_range = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+  return true_range.ewm(alpha=1 / period, adjust=False).mean()
 
 
 def fetch_twelvedata_spot(
     symbol: str = "XAU/USD", interval: str = "1h", outputsize: int = 120
-):
+) -> tuple[pd.DataFrame | None, str | None]:
   """Lädt Spot-Gold (XAU/USD) über Twelve Data, falls TWELVEDATA_API_KEY gesetzt ist."""
   api_key = os.getenv("TWELVEDATA_API_KEY")
   if not api_key:
@@ -49,7 +48,7 @@ def fetch_twelvedata_spot(
     df = df.sort_values("datetime").set_index("datetime")
     for col in ["open", "high", "low", "close"]:
       df[col.capitalize()] = pd.to_numeric(df[col], errors="coerce")
-    df = df.dropna(subset=["High", "Low", "Close"])
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
     if len(df) < 50:
       return None, None
     return df, "Gold Spot (XAU/USD - TwelveData)"
@@ -58,7 +57,9 @@ def fetch_twelvedata_spot(
     return None, None
 
 
-def get_gold_data(interval: str = "1h", period: str = "1mo"):
+def get_gold_data(
+    interval: str = "1h", period: str = "1mo"
+) -> tuple[pd.DataFrame | None, str | None]:
   """Versucht zuerst Twelve Data (XAU/USD), dann Yahoo XAUUSD=X und als Fallback GC=F."""
   td_df, td_label = fetch_twelvedata_spot(symbol="XAU/USD", interval=interval)
   if td_df is not None:
@@ -86,8 +87,9 @@ def get_gold_data(interval: str = "1h", period: str = "1mo"):
       if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
-      if not df.empty and len(df) >= 50:
-        return df, label
+      required = {"Open", "High", "Low", "Close"}
+      if not df.empty and required.issubset(df.columns) and len(df) >= 50:
+        return df.dropna(subset=list(required)), label
 
       print(f"Zu wenig Daten fuer {symbol} (Zeilen: {len(df)}).")
     except Exception as e:
@@ -96,134 +98,112 @@ def get_gold_data(interval: str = "1h", period: str = "1mo"):
   return None, None
 
 
-def check_gold_setup() -> dict | None:
-  """Analysiert Gold auf 1H und berechnet nur den passenden Einstieg für die aktive Richtung."""
-  df, source_label = get_gold_data(interval="1h", period="1mo")
-  if df is None:
-    return None
-
+def evaluate_setup(df: pd.DataFrame, source_label: str) -> dict | None:
+  """Bewertet das 1H-Gold-Setup auf Basis der letzten abgeschlossenen Kerze."""
   df = df.copy()
   df["EMA_20"] = df["Close"].ewm(span=20, adjust=False).mean()
   df["EMA_50"] = df["Close"].ewm(span=50, adjust=False).mean()
   df["ATR"] = calculate_atr(df, period=12)
 
-  current_price = float(df["Close"].iloc[-1])
-  prev_close = float(df["Close"].iloc[-2])
-  prev_high = float(df["High"].iloc[-2])
-  prev_low = float(df["Low"].iloc[-2])
-  prev_ema_20 = float(df["EMA_20"].iloc[-2])
-  ema_20 = float(df["EMA_20"].iloc[-1])
-  ema_50 = float(df["EMA_50"].iloc[-1])
-  atr = float(df["ATR"].iloc[-1])
+  c_close = float(df["Close"].iloc[-1])
+  sig_close = float(df["Close"].iloc[-2])
+  sig_open = float(df["Open"].iloc[-2])
+  sig_high = float(df["High"].iloc[-2])
+  sig_low = float(df["Low"].iloc[-2])
+  ema_20 = float(df["EMA_20"].iloc[-2])
+  ema_50 = float(df["EMA_50"].iloc[-2])
+  atr = float(df["ATR"].iloc[-2])
 
-  if any(
-      pd.isna(x)
-      for x in [
-          current_price,
-          prev_close,
-          prev_high,
-          prev_low,
-          prev_ema_20,
-          ema_20,
-          ema_50,
-          atr,
-      ]
+  if (
+      any(
+          pd.isna(v)
+          for v in [
+              c_close,
+              sig_close,
+              sig_open,
+              sig_high,
+              sig_low,
+              ema_20,
+              ema_50,
+              atr,
+          ]
+      )
+      or atr <= 0
   ):
-    print("Indikatoren enthalten NaN-Werte.")
+    print("Indikatoren enthalten NaN-Werte oder ATR <= 0.")
     return None
 
   buffer = 0.1 * atr
+  bull_candle = sig_close > sig_open and c_close >= sig_close - 0.25 * atr
+  bear_candle = sig_close < sig_open and c_close <= sig_close + 0.25 * atr
 
-  strong_bullish = current_price > ema_20 and ema_20 > ema_50
-  strong_bearish = current_price < ema_20 and ema_20 < ema_50
+  if ema_20 > ema_50 and sig_close > ema_20 and bull_candle:
+    entry = max(c_close, sig_high) + buffer
+    sl = entry - 1.5 * atr
+    tp = entry + 3.0 * atr
+    return {
+        "symbol": source_label,
+        "timeframe": "1H",
+        "candle_time": str(df.index[-2]),
+        "trend": "BULLISH 🟢",
+        "signal": "BUY (LONG) 🟢",
+        "trade_advice": f"Long ab ${entry:.2f}",
+        "price": round(c_close, 2),
+        "buy_entry": round(entry, 2),
+        "short_entry": None,
+        "sl": round(sl, 2),
+        "tp": round(tp, 2),
+        "ema_20": round(ema_20, 2),
+        "ema_50": round(ema_50, 2),
+    }
 
-  early_bullish_break = (
-      current_price > ema_20 and prev_close <= prev_ema_20
-  ) or (current_price > ema_50 and current_price > ema_20)
-  early_bearish_break = (
-      current_price < ema_20 and prev_close >= prev_ema_20
-  ) or (current_price < ema_50 and current_price < ema_20)
-
-  buy_entry = None
-  short_entry = None
-  buy_sl = None
-  buy_tp = None
-  short_sl = None
-  short_tp = None
-
-  if strong_bullish:
-    buy_entry = max(current_price, prev_high) + buffer
-    buy_sl = buy_entry - (1.5 * atr)
-    buy_tp = buy_entry + (3.0 * atr)
-    entry_price = buy_entry
-    stop_loss = buy_sl
-    take_profit = buy_tp
-    trend = "BULLISH 🟢"
-    signal = "BUY (LONG) 🟢"
-    trade_advice = f"JA (Long ab ${round(entry_price, 2)}) 🟢"
-  elif early_bullish_break:
-    buy_entry = max(current_price, prev_high, ema_20) + buffer
-    buy_sl = buy_entry - (1.5 * atr)
-    buy_tp = buy_entry + (3.0 * atr)
-    entry_price = buy_entry
-    stop_loss = buy_sl
-    take_profit = buy_tp
-    trend = "BULLISH / AUSBRUCH 🟢"
-    signal = "BUY (EARLY LONG) 🟢"
-    trade_advice = f"FRÜHES LONG-SIGNAL (ab ${round(entry_price, 2)}) 🟢"
-  elif strong_bearish:
-    # Nur wenn der Trend bärisch ist und nach unten läuft: Short-Einstieg berechnen
-    short_entry = min(current_price, prev_low) - buffer
-    short_sl = short_entry + (1.5 * atr)
-    short_tp = short_entry - (3.0 * atr)
-    entry_price = short_entry
-    stop_loss = short_sl
-    take_profit = short_tp
-    trend = "BEARISH 🔴"
-    signal = "SELL / SHORT 🔴"
-    trade_advice = f"JA (Short ab ${round(entry_price, 2)} bei fallendem Kurs) 🔴"
-  elif early_bearish_break:
-    # Früher Rücksetzer / Bruch nach unten: Short-Einstieg berechnen
-    short_entry = min(current_price, prev_low, ema_20) - buffer
-    short_sl = short_entry + (1.5 * atr)
-    short_tp = short_entry - (3.0 * atr)
-    entry_price = short_entry
-    stop_loss = short_sl
-    take_profit = short_tp
-    trend = "BEARISH / RÜCKSETZER 🔴"
-    signal = "SELL / EARLY SHORT 🔴"
-    trade_advice = f"FRÜHES SHORT-SIGNAL (ab ${round(entry_price, 2)}) 🔴"
-  else:
-    entry_price = current_price
-    stop_loss = 0.0
-    take_profit = 0.0
-    trend = "NEUTRAL / KORREKTUR 🟡"
-    signal = "KEIN KLARES SIGNAL (NEUTRAL) 🟡"
-    trade_advice = "NEUTRAL (Kein aktiver Buy- oder Short-Einstieg) 🟡"
+  if ema_20 < ema_50 and sig_close < ema_20 and bear_candle:
+    entry = min(c_close, sig_low) - buffer
+    sl = entry + 1.5 * atr
+    tp = entry - 3.0 * atr
+    return {
+        "symbol": source_label,
+        "timeframe": "1H",
+        "candle_time": str(df.index[-2]),
+        "trend": "BEARISH 🔴",
+        "signal": "SELL (SHORT) 🔴",
+        "trade_advice": f"Short ab ${entry:.2f}",
+        "price": round(c_close, 2),
+        "buy_entry": None,
+        "short_entry": round(entry, 2),
+        "sl": round(sl, 2),
+        "tp": round(tp, 2),
+        "ema_20": round(ema_20, 2),
+        "ema_50": round(ema_50, 2),
+    }
 
   return {
       "symbol": source_label,
       "timeframe": "1H",
-      "trend": trend,
-      "signal": signal,
-      "trade_advice": trade_advice,
-      "price": round(current_price, 2),
-      "buy_entry": round(buy_entry, 2) if buy_entry is not None else None,
-      "short_entry": round(short_entry, 2) if short_entry is not None else None,
-      "entry": round(entry_price, 2),
-      "sl": round(stop_loss, 2),
-      "tp": round(take_profit, 2),
-      "buy_sl": round(buy_sl, 2) if buy_sl is not None else None,
-      "buy_tp": round(buy_tp, 2) if buy_tp is not None else None,
-      "short_sl": round(short_sl, 2) if short_sl is not None else None,
-      "short_tp": round(short_tp, 2) if short_tp is not None else None,
+      "candle_time": str(df.index[-2]),
+      "trend": "NEUTRAL / ÜBERGANG 🟡",
+      "signal": "WAIT / NO TRADE 🟡",
+      "trade_advice": "Kein klares Setup – abwarten",
+      "price": round(c_close, 2),
+      "buy_entry": None,
+      "short_entry": None,
+      "sl": None,
+      "tp": None,
       "ema_20": round(ema_20, 2),
       "ema_50": round(ema_50, 2),
   }
 
 
+def check_gold_setup() -> dict | None:
+  """Lädt Marktdaten und berechnet das aktuelle 1H-Setup."""
+  df, source_label = get_gold_data(interval="1h", period="1mo")
+  if df is None or source_label is None:
+    return None
+  return evaluate_setup(df, source_label)
+
+
 def send_telegram_message(message_text: str) -> None:
-  """Sendet die Nachricht an Telegram ueber Umgebungsvariablen (Secrets)."""
+  """Sendet die Nachricht an Telegram über Umgebungsvariablen."""
   token = os.getenv("TELEGRAM_TOKEN")
   chat_id = os.getenv("TELEGRAM_CHAT_ID")
 
@@ -235,10 +215,7 @@ def send_telegram_message(message_text: str) -> None:
     return
 
   url = f"https://api.telegram.org/bot{token}/sendMessage"
-  payload = {
-      "chat_id": chat_id,
-      "text": message_text,
-  }
+  payload = {"chat_id": chat_id, "text": message_text}
   try:
     response = requests.post(url, json=payload, timeout=10)
     if not response.ok:
@@ -250,33 +227,33 @@ def send_telegram_message(message_text: str) -> None:
 
 
 def format_report(data: dict, current_time: str) -> str:
-  """Formatiert den Analysebericht ohne widersprüchliche Gegen-Einstiege."""
+  """Formatiert den Analysebericht für Konsole und Telegram."""
   lines = [
       "",
       "📊 1H UPDATE: GOLD STATUS 📊",
       "-----------------------------------",
       f"• Asset: {data['symbol']} ({data['timeframe']})",
+      f"• Kerze (abgeschlossen): {data['candle_time']}",
       f"• Signal / Status: {data['signal']}",
       f"• Trend: {data['trend']}",
       f"• Empfehlung: {data['trade_advice']}",
       "",
-      f"1️⃣ Aktuell: ${data['price']}",
+      f"1️⃣ Aktuell: ${data['price']:.2f}",
   ]
 
   if data["buy_entry"] is not None:
-    lines.append(f"2️⃣ Buy-Einstieg: ${data['buy_entry']}")
-
+    lines.append(f"2️⃣ Buy-Einstieg: ${data['buy_entry']:.2f}")
   if data["short_entry"] is not None:
-    lines.append(f"3️⃣ Short-Einstieg: ${data['short_entry']}")
+    lines.append(f"3️⃣ Short-Einstieg: ${data['short_entry']:.2f}")
 
-  if data["sl"] > 0:
-    lines.append(f"4️⃣ SL / TP: SL ${data['sl']} | TP ${data['tp']}")
+  if data["sl"] is not None and data["tp"] is not None:
+    lines.append(f"4️⃣ SL / TP: SL ${data['sl']:.2f} | TP ${data['tp']:.2f}")
   else:
     lines.append("4️⃣ SL / TP: Kein aktiver Trade (Neutral)")
 
   lines.extend([
       "",
-      f"• EMA 20: ${data['ema_20']} | EMA 50: ${data['ema_50']}",
+      f"• EMA 20: ${data['ema_20']:.2f} | EMA 50: ${data['ema_50']:.2f}",
       f"🕒 Zeit: {current_time}",
   ])
   return "\n".join(lines)
@@ -287,7 +264,6 @@ def run_once() -> None:
   print(f"\n[{current_time}] Starte 1H Gold-Analyse...")
 
   data = check_gold_setup()
-
   if data:
     report = format_report(data, current_time)
     print(report)
