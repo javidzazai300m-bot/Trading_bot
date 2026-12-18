@@ -301,3 +301,7 @@ def run_once() -> None:
 
 def main() -> None:
   run_once()
+
+
+if __name__ == "__main__":
+  main()
